@@ -1,0 +1,889 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <Preferences.h>
+#include <SPIFFS.h>
+#include <RTClib.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <driver/i2s_std.h>
+
+// ================= WIFI =================
+
+const char* ssid = "jarvis";
+const char* password = "12345678";
+
+WebServer server(80);
+Preferences prefs;
+
+// ================= OLED =================
+
+#define OLED_SDA 21
+#define OLED_SCL 22
+
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+
+// ================= RTC =================
+
+RTC_DS3231 rtc;
+
+// ================= AUDIO =================
+
+#define BCLK 27
+#define LRC 26
+#define DIN 25
+
+bool audioReady = false;
+i2s_chan_handle_t txChan = NULL;
+bool playing = false;
+File wavFile;
+uint8_t audioBuf[512];
+size_t audioLen = 0;
+size_t audioPos = 0;
+
+// ================= MICROPHONE =================
+
+#define MIC_PIN 34
+
+int micLevel = 0;
+
+// ================= REMINDERS =================
+
+#define MAX_REMINDERS 10
+
+struct Reminder {
+  String text;
+  String date;
+  String time;
+  bool enabled;
+};
+
+Reminder reminders[MAX_REMINDERS];
+
+int reminderCount = 0;
+
+String lastTriggered = "";
+
+// ================= OLED ANIMATION =================
+
+unsigned long lastBlink = 0;
+unsigned long lastClock = 0;
+
+bool eyesClosed = false;
+
+#define EYES_OPEN_MS 2800
+#define EYES_CLOSED_MS 150
+
+// ================= AUDIO INITIALIZATION =================
+
+void audioBegin() {
+
+  i2s_chan_config_t chanCfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+  chanCfg.dma_desc_num = 8;
+  chanCfg.dma_frame_num = 256;
+  chanCfg.auto_clear = true;
+
+  esp_err_t result = i2s_new_channel(&chanCfg, &txChan, NULL);
+
+  i2s_std_config_t stdCfg = {
+    .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(16000),
+    .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO),
+    .gpio_cfg = {
+      .mclk = I2S_GPIO_UNUSED,
+      .bclk = (gpio_num_t)BCLK,
+      .ws = (gpio_num_t)LRC,
+      .dout = (gpio_num_t)DIN,
+      .din = I2S_GPIO_UNUSED,
+      .invert_flags = { false, false, false },
+    },
+  };
+
+  if (result == ESP_OK) result = i2s_channel_init_std_mode(txChan, &stdCfg);
+  if (result == ESP_OK) result = i2s_channel_enable(txChan);
+
+  audioReady = (result == ESP_OK);
+
+  Serial.println(audioReady ? "Audio ready" : "Audio error");
+}
+
+// ================= SPEAKER (NON-BLOCKING) =================
+
+void startVoice() {
+
+  if (!audioReady || playing) return;
+
+  wavFile = SPIFFS.open("/reminder.wav", FILE_READ);
+
+  if (!wavFile) {
+    Serial.println("WAV file missing");
+    return;
+  }
+
+  if (wavFile.size() <= 44) {
+    wavFile.close();
+    Serial.println("WAV file too small");
+    return;
+  }
+
+  wavFile.seek(44);   // skip WAV header
+
+  audioLen = 0;
+  audioPos = 0;
+  playing = true;
+}
+
+// Called every loop: pushes a little audio each time, never blocks
+void audioTask() {
+
+  if (!playing) return;
+
+  if (audioPos >= audioLen) {
+
+    audioLen = wavFile.read(audioBuf, sizeof(audioBuf));
+    audioPos = 0;
+
+    if (audioLen == 0) {
+      wavFile.close();
+      playing = false;
+      return;
+    }
+  }
+
+  size_t written = 0;
+
+  i2s_channel_write(
+    txChan,
+    audioBuf + audioPos,
+    audioLen - audioPos,
+    &written,
+    0               // do not wait
+  );
+
+  audioPos += written;
+}
+
+void speakReminder(const String& message) {
+
+  Serial.println("Reminder: " + message);
+
+  startVoice();
+}
+
+// ================= DATE AND TIME =================
+
+String getTime() {
+
+  DateTime now = rtc.now();
+
+  char b[9];
+
+  snprintf(b, sizeof(b), "%02d:%02d:%02d",
+           now.hour(), now.minute(), now.second());
+
+  return String(b);
+}
+
+// ================= STORAGE =================
+
+void saveReminders() {
+
+  prefs.putInt("count", reminderCount);
+
+  for (int i = 0; i < reminderCount; i++) {
+
+    String p = String(i);
+
+    prefs.putString((p + "text").c_str(), reminders[i].text);
+    prefs.putString((p + "date").c_str(), reminders[i].date);
+    prefs.putString((p + "time").c_str(), reminders[i].time);
+    prefs.putBool((p + "enabled").c_str(), reminders[i].enabled);
+  }
+
+  for (int i = reminderCount; i < MAX_REMINDERS; i++) {
+
+    String p = String(i);
+
+    prefs.remove((p + "text").c_str());
+    prefs.remove((p + "date").c_str());
+    prefs.remove((p + "time").c_str());
+    prefs.remove((p + "enabled").c_str());
+  }
+}
+
+void loadReminders() {
+
+  reminderCount = prefs.getInt("count", 0);
+
+  if (reminderCount < 0 || reminderCount > MAX_REMINDERS) {
+    reminderCount = 0;
+  }
+
+  for (int i = 0; i < reminderCount; i++) {
+
+    String p = String(i);
+
+    reminders[i].text = prefs.getString((p + "text").c_str(), "");
+    reminders[i].date = prefs.getString((p + "date").c_str(), "");
+    reminders[i].time = prefs.getString((p + "time").c_str(), "");
+    reminders[i].enabled = prefs.getBool((p + "enabled").c_str(), true);
+  }
+}
+
+// ================= REMINDER CHECK =================
+
+void checkReminders() {
+
+  DateTime now = rtc.now();
+
+  char d[12];
+  char t[6];
+
+  snprintf(d, sizeof(d), "%04d-%02d-%02d",
+           now.year(), now.month(), now.day());
+
+  snprintf(t, sizeof(t), "%02d:%02d",
+           now.hour(), now.minute());
+
+  String key = String(d) + " " + String(t);
+
+  if (key == lastTriggered) return;
+
+  for (int i = 0; i < reminderCount; i++) {
+
+    if (reminders[i].enabled &&
+        reminders[i].date == d &&
+        reminders[i].time == t) {
+
+      lastTriggered = key;
+
+      speakReminder(reminders[i].text);
+
+      break;
+    }
+  }
+}
+
+// ================= OLED EYES =================
+
+void drawEyes() {
+
+  // Clear only the eye area so the clock is not wiped
+  display.fillRect(0, 0, 128, 53, SSD1306_BLACK);
+
+  if (eyesClosed) {
+
+    display.drawLine(17, 32, 53, 32, SSD1306_WHITE);
+    display.drawLine(75, 32, 111, 32, SSD1306_WHITE);
+
+  } else {
+
+    display.fillRoundRect(17, 14, 36, 38, 12, SSD1306_WHITE);
+    display.fillRoundRect(75, 14, 36, 38, 12, SSD1306_WHITE);
+
+    display.fillCircle(35, 32, 7, SSD1306_BLACK);
+    display.fillCircle(93, 32, 7, SSD1306_BLACK);
+  }
+
+  display.display();
+}
+
+void drawClock() {
+
+  display.fillRect(0, 53, 128, 11, SSD1306_BLACK);
+
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(35, 55);
+
+  display.print(getTime());
+
+  display.display();
+}
+
+void updateOLED() {
+
+  unsigned long wait = eyesClosed ? EYES_CLOSED_MS : EYES_OPEN_MS;
+
+  if (millis() - lastBlink > wait) {
+
+    lastBlink = millis();
+
+    eyesClosed = !eyesClosed;
+
+    drawEyes();
+  }
+
+  if (millis() - lastClock > 1000) {
+
+    lastClock = millis();
+
+    drawClock();
+  }
+}
+
+// ================= MICROPHONE =================
+
+void readMicrophone() {
+
+  int low = 4095;
+  int high = 0;
+
+  for (int i = 0; i < 80; i++) {
+
+    int value = analogRead(MIC_PIN);
+
+    if (value < low) low = value;
+    if (value > high) high = value;
+
+    delayMicroseconds(1200);
+  }
+
+  micLevel = high - low;
+}
+
+// ================= WEBSITE =================
+
+const char webpage[] PROGMEM = R"rawliteral(
+
+<!DOCTYPE html>
+<html>
+<head>
+
+<meta name="viewport"
+content="width=device-width,initial-scale=1">
+
+<title>Smart Reminder Bot</title>
+
+<style>
+
+body {
+  background:linear-gradient(135deg,#111827,#2563eb);
+  font-family:Arial;
+  padding:15px;
+  color:white;
+}
+
+.container {
+  max-width:480px;
+  margin:auto;
+}
+
+.card {
+  background:white;
+  color:#111827;
+  padding:18px;
+  margin:15px 0;
+  border-radius:15px;
+}
+
+input {
+  width:100%;
+  box-sizing:border-box;
+  padding:12px;
+  margin:7px 0;
+  border:1px solid #ddd;
+  border-radius:8px;
+}
+
+button {
+  padding:11px;
+  border:0;
+  border-radius:8px;
+  color:white;
+  background:#2563eb;
+  margin:5px;
+}
+
+.delete {
+  background:#dc2626;
+}
+
+.edit {
+  background:#059669;
+}
+
+#clock {
+  text-align:center;
+  font-size:30px;
+  font-weight:bold;
+}
+
+</style>
+</head>
+
+<body>
+
+<div class="container">
+
+<h2 align="center">
+🤖 Smart Voice Reminder Bot
+</h2>
+
+<div class="card">
+
+<div id="clock">--:--:--</div>
+
+<p id="status">Connecting...</p>
+
+<p>Microphone:
+<span id="mic">0</span>
+</p>
+
+</div>
+
+<div class="card">
+
+<h3>Add Reminder</h3>
+
+<input id="event"
+placeholder="Enter event">
+
+<label>Date</label>
+
+<input id="date" type="date">
+
+<label>Time</label>
+
+<input id="time" type="time">
+
+<button onclick="addReminder()">
+Save Reminder
+</button>
+
+</div>
+
+<div class="card">
+
+<h3>Set RTC Time</h3>
+
+<input id="rtc" type="datetime-local">
+
+<button onclick="setClock()">
+Set Time
+</button>
+
+</div>
+
+<div class="card">
+
+<h3>Saved Reminders</h3>
+
+<div id="list"></div>
+
+</div>
+
+</div>
+
+<script>
+
+async function updateStatus() {
+
+ try {
+
+  let r = await fetch('/status');
+  let d = await r.json();
+
+  document.getElementById('clock').innerText=d.time;
+
+  document.getElementById('mic').innerText=d.mic;
+
+  document.getElementById('status').innerText=
+    'ESP32 ONLINE | Reminders: '+d.count;
+
+ } catch(e) {}
+
+}
+
+async function loadReminders() {
+
+ try {
+
+  let r = await fetch('/list');
+  let a = await r.json();
+
+  let html='';
+
+  a.forEach((x,i)=>{
+
+   html+=`
+   <div style="border-bottom:1px solid #ddd;padding:10px">
+
+   <b>${escapeHTML(x.text)}</b><br>
+
+   ${escapeHTML(x.date)} ${escapeHTML(x.time)}<br>
+
+   <button class="edit"
+   onclick="editReminder(${i})">
+   Edit
+   </button>
+
+   <button class="delete"
+   onclick="deleteReminder(${i})">
+   Delete
+   </button>
+
+   </div>`;
+  });
+
+  document.getElementById('list').innerHTML=
+    html || 'No reminders';
+
+ } catch(e) {}
+
+}
+
+function escapeHTML(s) {
+ return String(s).replace(/[&<>"']/g,
+  c => ({'&':'&amp;','<':'&lt;','>':'&gt;',
+  '"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function addReminder() {
+
+ let q = new URLSearchParams({
+
+  text:document.getElementById('event').value,
+
+  date:document.getElementById('date').value,
+
+  time:document.getElementById('time').value
+
+ });
+
+ let r=await fetch('/add?'+q);
+
+ alert(await r.text());
+
+ loadReminders();
+
+}
+
+async function editReminder(i) {
+
+ let a=await(await fetch('/list')).json();
+
+ let x=a[i];
+
+ let text=prompt('Event',x.text);
+ if(text===null)return;
+
+ let date=prompt('Date YYYY-MM-DD',x.date);
+ if(date===null)return;
+
+ let time=prompt('Time HH:MM',x.time);
+ if(time===null)return;
+
+ let q=new URLSearchParams({
+  i,text,date,time
+ });
+
+ alert(await(await fetch('/edit?'+q)).text());
+
+ loadReminders();
+
+}
+
+async function deleteReminder(i) {
+
+ if(!confirm('Delete reminder?'))return;
+
+ alert(await(await fetch('/delete?i='+i)).text());
+
+ loadReminders();
+
+}
+
+async function setClock() {
+
+ let dt=document.getElementById('rtc').value;
+
+ if(!dt)return;
+
+ let q=new URLSearchParams({dt});
+
+ alert(await(await fetch('/settime?'+q)).text());
+
+ updateStatus();
+
+}
+
+setInterval(updateStatus,1500);
+
+setInterval(loadReminders,5000);
+
+updateStatus();
+loadReminders();
+
+</script>
+
+</body>
+</html>
+
+)rawliteral";
+
+// ================= VALIDATION =================
+
+bool validDate(const String& s) {
+
+  if (s.length() != 10 || s[4] != '-' || s[7] != '-')
+    return false;
+
+  int y = s.substring(0, 4).toInt();
+  int m = s.substring(5, 7).toInt();
+  int d = s.substring(8, 10).toInt();
+
+  return y >= 2024 && y <= 2099 &&
+         m >= 1 && m <= 12 &&
+         d >= 1 && d <= 31;
+}
+
+bool validTime(const String& s) {
+
+  if (s.length() != 5 || s[2] != ':')
+    return false;
+
+  int h = s.substring(0, 2).toInt();
+  int m = s.substring(3, 5).toInt();
+
+  return h >= 0 && h <= 23 && m >= 0 && m <= 59;
+}
+
+// ================= WEB SERVER ROUTES =================
+
+void setupWebServer() {
+
+  server.on("/", HTTP_GET, []() {
+    server.send_P(200, "text/html", webpage);
+  });
+
+  server.on("/status", HTTP_GET, []() {
+
+    String json = "{\"time\":\"" + getTime() +
+                  "\",\"mic\":" + String(micLevel) +
+                  ",\"count\":" + String(reminderCount) + "}";
+
+    server.send(200, "application/json", json);
+  });
+
+  server.on("/list", HTTP_GET, []() {
+
+    String json = "[";
+
+    for (int i = 0; i < reminderCount; i++) {
+
+      if (i) json += ",";
+
+      String text = reminders[i].text;
+      text.replace("\\", "\\\\");
+      text.replace("\"", "\\\"");
+
+      json += "{\"text\":\"" + text +
+              "\",\"date\":\"" + reminders[i].date +
+              "\",\"time\":\"" + reminders[i].time + "\"}";
+    }
+
+    json += "]";
+
+    server.send(200, "application/json", json);
+  });
+
+  server.on("/add", HTTP_GET, []() {
+
+    if (!server.hasArg("text") ||
+        !server.hasArg("date") ||
+        !server.hasArg("time")) {
+      server.send(400, "text/plain", "Missing details");
+      return;
+    }
+
+    String text = server.arg("text");
+    String date = server.arg("date");
+    String tm = server.arg("time");
+
+    if (reminderCount >= MAX_REMINDERS ||
+        text.length() == 0 || text.length() > 60 ||
+        !validDate(date) || !validTime(tm)) {
+      server.send(400, "text/plain", "Invalid details");
+      return;
+    }
+
+    text.replace("|", " ");
+
+    reminders[reminderCount].text = text;
+    reminders[reminderCount].date = date;
+    reminders[reminderCount].time = tm;
+    reminders[reminderCount].enabled = true;
+
+    reminderCount++;
+
+    saveReminders();
+
+    server.send(200, "text/plain", "Reminder saved");
+  });
+
+  server.on("/delete", HTTP_GET, []() {
+
+    int i = server.arg("i").toInt();
+
+    if (i < 0 || i >= reminderCount) {
+      server.send(400, "text/plain", "Invalid index");
+      return;
+    }
+
+    for (int j = i; j < reminderCount - 1; j++) {
+      reminders[j] = reminders[j + 1];
+    }
+
+    reminderCount--;
+
+    saveReminders();
+
+    server.send(200, "text/plain", "Deleted");
+  });
+
+  server.on("/edit", HTTP_GET, []() {
+
+    int i = server.arg("i").toInt();
+
+    String text = server.arg("text");
+    String date = server.arg("date");
+    String tm = server.arg("time");
+
+    if (i < 0 || i >= reminderCount ||
+        text.length() == 0 || text.length() > 60 ||
+        !validDate(date) || !validTime(tm)) {
+      server.send(400, "text/plain", "Invalid details");
+      return;
+    }
+
+    text.replace("|", " ");
+
+    reminders[i].text = text;
+    reminders[i].date = date;
+    reminders[i].time = tm;
+
+    saveReminders();
+
+    server.send(200, "text/plain", "Updated");
+  });
+
+  server.on("/settime", HTTP_GET, []() {
+
+    String dt = server.arg("dt");
+
+    if (dt.length() != 16 ||
+        dt.charAt(4) != '-' ||
+        dt.charAt(7) != '-' ||
+        dt.charAt(10) != 'T' ||
+        dt.charAt(13) != ':') {
+      server.send(400, "text/plain", "Invalid date");
+      return;
+    }
+
+    int y = dt.substring(0, 4).toInt();
+    int mo = dt.substring(5, 7).toInt();
+    int d = dt.substring(8, 10).toInt();
+    int h = dt.substring(11, 13).toInt();
+    int m = dt.substring(14, 16).toInt();
+
+    if (y < 2024 || y > 2099 || mo < 1 || mo > 12 ||
+        d < 1 || d > 31 || h < 0 || h > 23 || m < 0 || m > 59) {
+      server.send(400, "text/plain", "Invalid time");
+      return;
+    }
+
+    rtc.adjust(DateTime(y, mo, d, h, m, 0));
+
+    lastTriggered = "";
+
+    server.send(200, "text/plain", "RTC updated");
+  });
+
+  server.begin();
+}
+
+// ================= SETUP =================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  Wire.begin(OLED_SDA, OLED_SCL);
+  Wire.setClock(400000);   // faster I2C so OLED refresh doesn't stall audio
+
+  analogReadResolution(12);
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("OLED error");
+  }
+
+  display.clearDisplay();
+  display.display();
+
+  if (!rtc.begin()) {
+
+    Serial.println("RTC error");
+
+    while (true) delay(1000);
+  }
+
+  if (rtc.lostPower()) {
+    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+  }
+
+  if (!SPIFFS.begin(true)) {
+    Serial.println("SPIFFS error");
+  }
+
+  prefs.begin("reminders", false);
+
+  loadReminders();
+
+  audioBegin();
+
+  pinMode(MIC_PIN, INPUT);
+
+  WiFi.mode(WIFI_AP);
+
+  WiFi.softAP(ssid, password);
+
+  Serial.print("Website: http://");
+  Serial.println(WiFi.softAPIP());
+
+  setupWebServer();
+
+  eyesClosed = false;
+  drawEyes();
+  drawClock();
+
+  lastBlink = millis();
+  lastClock = millis();
+
+  Serial.println("Smart Reminder Bot Ready");
+}
+
+// ================= LOOP =================
+
+void loop() {
+
+  server.handleClient();
+
+  audioTask();
+
+  checkReminders();
+
+  updateOLED();
+
+  static unsigned long lastMic = 0;
+
+  // Skip mic sampling while audio plays so the speaker never starves
+  if (!playing && millis() - lastMic > 250) {
+
+    lastMic = millis();
+
+    readMicrophone();
+  }
+
+  delay(1000);
+}
